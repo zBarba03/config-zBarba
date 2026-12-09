@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+#
+# switch-wallpaper.sh
+#
+# Purpose:
+#   Switch the KDE Plasma wallpaper (with a slow crossfade), then regenerate
+#   a Material You palette from that wallpaper via matugen, and finally push
+#   the resulting accent color into KDE itself. Any other app-specific
+#   theming (Neovim, Starship, Discord, Obsidian, etc.) is left to your own
+#   matugen templates configured in ~/.config/matugen/config.toml — this
+#   script only triggers `matugen image`, it does not know or care what
+#   templatesexist.
+#
+# Usage:
+#   switch-wallpaper.sh [wallpaper-name]
+#     wallpaper-name : filename WITHOUT path and WITHOUT extension,
+#                      e.g. "mountains" for ~/Pictures/Wallpapers/mountains.jpg
+#     If omitted, a random wallpaper from the folder is picked.
+#
+# Requirements:
+#   - matugen        (palette generation + running your templates)
+#   - kwriteconfig6 / kreadconfig6 (KDE config CLI tools, from kconfig)
+#   - plasma-apply-wallpaperimage  (ships with plasma-workspace)
+#   - plasma-apply-colorscheme     (ships with plasma-workspace)
+#   - jq             (parsing matugen's JSON color output)
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# 1. CONFIGURATION — adjust these paths to match your setup.
+# ---------------------------------------------------------------------------
+
+# Folder where all your wallpapers live.
+WALLPAPER_DIR="$HOME/Pictures/wallpaper"
+
+# How long (ms) the crossfade between old and new wallpaper should take.
+# This is NOT something plasma-apply-wallpaperimage controls directly —
+# it's a setting baked into the Image/Slideshow wallpaper plugin's own
+# config schema. We poke it here every run so it's always in sync,
+# instead of requiring a one-time manual edit.
+FADE_DURATION_MS=0
+
+# ---------------------------------------------------------------------------
+# 2. RESOLVE WHICH WALLPAPER TO USE
+# ---------------------------------------------------------------------------
+
+# The argument (if given) is a bare name, e.g. "forest" — we still need to
+# find the actual file on disk, since we don't know its extension up front.
+requested_name="${1:-}"
+IMG_PATTERN=( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' )
+
+if [[ -z "$requested_name" ]]; then
+    wallpaper_path="$(find "$WALLPAPER_DIR" -type f \( "${IMG_PATTERN[@]}" \) | shuf -n 1)"
+else
+    target="$WALLPAPER_DIR/$requested_name"
+    if [[ -d "$target" ]]; then
+        # Folder given: pick randomly from everything inside it.
+        wallpaper_path="$(find "$target" -type f \( "${IMG_PATTERN[@]}" \) | shuf -n 1)"
+    elif [[ -f "$target" ]]; then
+        # Exact relative path (with extension) given.
+        wallpaper_path="$target"
+    else
+        # No extension: search in the given subfolder for a matching basename.
+        wallpaper_path="$(find "$WALLPAPER_DIR/$(dirname "$requested_name")" -maxdepth 1 -type f \
+            -iname "$(basename "$requested_name").*" | head -n 1)"
+    fi
+fi
+
+# echo "selected $wallpaper_path"
+
+# ---------------------------------------------------------------------------
+# 3. CONFIGURE THE CROSSFADE DURATION ON THE ACTIVE WALLPAPER PLUGIN
+# ---------------------------------------------------------------------------
+
+# plasma-apply-wallpaperimage uses the "org.kde.image" plugin under the hood
+# for a single static image. Its transition duration lives in the per-user
+# plasma config, under the wallpaper plugin's own config group. We set it
+# here so the fade is slow every time, without requiring you to hand-edit
+# the file once and hope it never resets.
+#
+# NOTE: the exact config group can shift between Plasma versions — if the
+# fade doesn't visibly slow down, inspect:
+#   ~/.config/plasma-org.kde.plasma.desktop-appletsrc
+# and locate the [Wallpaper][org.kde.image][General] (or [...slideshow...])
+# section for the "TransitionAnimationDuration" key, then adjust the path
+# below to match.
+kwriteconfig6 --file plasma-org.kde.plasma.desktop-appletsrc \
+    --group "Containments" \
+    --group "Wallpaper" \
+    --group "org.kde.image" \
+    --group "General" \
+    --key "TransitionAnimationDuration" "$FADE_DURATION_MS" || true
+
+# ---------------------------------------------------------------------------
+# 4. APPLY THE WALLPAPER (this is what actually triggers the crossfade)
+# ---------------------------------------------------------------------------
+
+plasma-apply-wallpaperimage "$wallpaper_path"
+
+# also update lock screen wallpaper
+kwriteconfig6 --file kscreenlockerrc --group Greeter --group Wallpaper --group org.kde.image --group General --key Image "$wallpaper_path"
+
+# ---------------------------------------------------------------------------
+# 5. GENERATE THE PALETTE WITH MATUGEN AND RUN *YOUR* TEMPLATES
+# ---------------------------------------------------------------------------
+
+# This single call is what regenerates colors and re-runs every template +
+# hook you've defined in ~/.config/matugen/config.toml (Discord, Obsidian,
+# Neovim, Starship, whatever you add later).
+#
+# We additionally ask matugen to dump its resulting palette as JSON so we
+# can pull the accent color back out for KDE in step 6, without needing a
+# second source of truth.
+matugen_json="$(matugen image "$wallpaper_path" --json hex --mode dark --prefer saturation)"
+
+# ---------------------------------------------------------------------------
+# 6. PUSH THE ACCENT COLOR INTO KDE ITSELF
+# ---------------------------------------------------------------------------
+
+# Pull matugen's "primary" color out of its JSON output. Adjust the jq path
+# below if your matugen version nests colors differently (run the command
+# above manually and inspect its JSON once to confirm the key names).
+accent_hex="$(echo "$matugen_json" | jq -r '.colors.dark.primary // .colors.primary')"
+
+if [[ -z "$accent_hex" || "$accent_hex" == "null" ]]; then
+    echo "WARNING — could not extract accent color from matugen output; skipping KDE accent update" >&2
+else
+    # echo "applying KDE accent color $accent_hex"
+
+    # Tell KDE to use a custom (non-wallpaper-derived) accent color, and
+    # set that color explicitly.
+    kwriteconfig6 --file kdeglobals --group General --key AccentColorFromWallpaper false
+    kwriteconfig6 --file kdeglobals --group General --key AccentColor "$accent_hex"
+
+    # kdeglobals is just a config file — plasmashell/kwin won't notice the
+    # change until something tells them to reload. Re-applying the current
+    # color scheme is the standard trick to force that reload without
+    # restarting plasmashell.
+    current_scheme="$(kreadconfig6 --file kdeglobals --group General --key ColorScheme)"
+    plasma-apply-colorscheme "$current_scheme" >/dev/null 2>&1 || true
+fi
+
+echo "done."
