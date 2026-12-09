@@ -1,6 +1,7 @@
-just some config files for quick setup
-
-# Setup
-## ~/
+home dotfiles
 .vimrc
-> vim configuration files
+.config (only some subfolders)
+- matugen
+- yazi
+
+TODO nvim
